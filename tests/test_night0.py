@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -96,29 +97,31 @@ def _get_evaluator() -> RuleEvaluatorProtocol:
         return _Night0FallbackEvaluator()
 
 
-@pytest.mark.asyncio
-async def test_night_0_end_to_end_replay() -> None:
-    data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    deliveries = sorted(data["deliveries"], key=lambda d: d["event"]["seq"])
-    evaluator = _get_evaluator()
+def test_night_0_end_to_end_replay() -> None:
+    async def run() -> None:
+        data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+        deliveries = sorted(data["deliveries"], key=lambda d: d["event"]["seq"])
+        evaluator = _get_evaluator()
 
-    start_ev = deliveries[0]["event"]
-    r1 = await _compile_or_stub(start_ev["config"]["rules"])
-    session = NightSessionState(start_ev["session_id"], start_ev["config"], r1)
+        start_ev = deliveries[0]["event"]
+        r1 = await _compile_or_stub(start_ev["config"]["rules"])
+        session = NightSessionState(start_ev["session_id"], start_ev["config"], r1)
 
-    for item in deliveries:
-        ev = item["event"]
-        expected = item["body"]
-        if ev["type"] == "RULES_UPDATE":
-            new_rs = await _compile_or_stub(ev["rules"])
-            session.update_ruleset(new_rs)
+        for item in deliveries:
+            ev = item["event"]
+            expected = item["body"]
+            if ev["type"] == "RULES_UPDATE":
+                new_rs = await _compile_or_stub(ev["rules"])
+                session.update_ruleset(new_rs)
 
-        actual = session.process_event(ev, evaluator)
-        assert actual["decision"] == expected["decision"]
-        assert actual["reason_codes"] == expected["reason_codes"]
-        assert actual["matched_rules"] == expected["matched_rules"]
-        assert actual["actions"] == expected["actions"]
-        if "balance_after" in expected:
-            assert actual["balance_after"] == expected["balance_after"]
-        if "facts" in expected:
-            assert actual["facts"] == expected["facts"]
+            actual = session.process_event(ev, evaluator)
+            assert actual["decision"] == expected["decision"]
+            assert actual["reason_codes"] == expected["reason_codes"]
+            assert actual["matched_rules"] == expected["matched_rules"]
+            assert actual["actions"] == expected["actions"]
+            if "balance_after" in expected:
+                assert actual["balance_after"] == expected["balance_after"]
+            if "facts" in expected:
+                assert actual["facts"] == expected["facts"]
+
+    asyncio.run(run())
