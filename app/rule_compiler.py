@@ -230,11 +230,33 @@ def _strip_leading_prefixes(s: str) -> str:
     return s
 
 
+_LIST_CTX_RE = re.compile(
+    r"\b(?:is\s+(?:one|none)\s+of|contains\s+any\s+of)\b[^.]*$", re.I
+)
+_CLAUSE_START_OR_VERB_RE = re.compile(
+    r"^(?:both\b|either\b|it\s+is\b|it's\b|the\b|whether\b|this\b|any\b|all\b|"
+    r"on\s+top\b|a\s+transfer\b|an?\s+mfs\b|a\s+card\b|a\s+bill\b|a\s+login\b)|"
+    r"\b(?:is|are|was|were|has|have|had|equals?|contains|exceeds|swapped|reset|moved|"
+    r"more\s+than|less\s+than|at\s+least|at\s+most|no\s+more|or\s+more|or\s+less|minutes?\s+ago)\b",
+    re.I,
+)
+
+
+def _inside_trailing_list(before: str, after: str) -> bool:
+    """Return True if we are splitting inside an unclosed 'is one of / contains any of' list."""
+    if not _LIST_CTX_RE.search(before):
+        return False
+    # Look at the next token before any comma/conjunction
+    head = re.split(r"\s+(?:and|or)\s+|,", after, maxsplit=1, flags=re.I)[0].strip()
+    return not _CLAUSE_START_OR_VERB_RE.search(head) and not _CLAUSE_START_OR_VERB_RE.search(after.split(",")[0])
+
+
 def _split_top_level(text: str, sep_word: str) -> list[str]:
-    """Split text by top-level ', and ' / ' and ' / ', or ' / ' or ' respecting quotes and parens."""
+    """Split text by top-level 'and'/'or', respecting quotes, parens, lists, and both/either pairing."""
     parts: list[str] = []
     in_quotes = False
     paren_depth = 0
+    scope_stack: list[str] = []
     buf: list[str] = []
     i = 0
     n = len(text)
@@ -253,30 +275,90 @@ def _split_top_level(text: str, sep_word: str) -> list[str]:
             elif ch == ")" and paren_depth > 0:
                 paren_depth -= 1
 
-            if paren_depth == 0:
-                # Match ", and " or " and " (or "or")
+            if paren_depth == 0 and (i == 0 or text[i - 1] in " ,)("):
                 rest = text[i:]
-                m = re.match(rf"^(?:,\s*)?\b{target}\b\s+", rest, flags=re.I)
-                if m and (i == 0 or text[i - 1] in " ,)"):
-                    # Do not split inside "X or more", "X or less", "missing or null",
-                    # "transfers, MFS cash-outs, card payments or bill payments",
-                    # "a transfer, MFS cash-out, card payment or bill payment",
-                    # "transfers or MFS cash-outs", "logins or transfers"
-                    after = rest[m.end() :].lstrip()
+                if re.match(r"^both\s+(?!of\b)", rest, flags=re.I):
+                    scope_stack.append("both")
+                elif re.match(r"^either\s+(?!of\b)", rest, flags=re.I):
+                    scope_stack.append("either")
+
+                m_and_pair = re.match(r"^(?:,\s*)?\band\b\s+", rest, flags=re.I)
+                m_or_pair = re.match(r"^(?:,\s*)?\bor\b\s+", rest, flags=re.I)
+
+                if target == "and" and m_and_pair:
+                    after = rest[m_and_pair.end() :].lstrip()
                     before = "".join(buf).strip()
-                    if target == "or" and (
+                    if not _inside_trailing_list(before, after):
+                        if scope_stack and scope_stack[-1] == "both":
+                            scope_stack.pop()
+                            if not scope_stack:
+                                if before:
+                                    parts.append(before)
+                                buf = []
+                                i += m_and_pair.end()
+                                continue
+                        elif not scope_stack:
+                            if before:
+                                parts.append(before)
+                            buf = []
+                            i += m_and_pair.end()
+                            continue
+                elif target == "or" and m_or_pair:
+                    after = rest[m_or_pair.end() :].lstrip()
+                    before = "".join(buf).strip()
+                    skip_phrase = bool(
                         re.match(r"^(?:more|less|null|older|above|fewer)\b", after, flags=re.I)
-                        or re.search(r"(?:outgoing\s+payments?|transfers?|logins?|cash-outs?|card\s+payments?|bill\s+payments?)\s*(?:\([^)]*)?$", before, flags=re.I)
-                    ):
-                        buf.append(ch)
-                        i += 1
-                        continue
-                    part = "".join(buf).strip(" ,")
-                    if part:
-                        parts.append(part)
-                    buf = []
-                    i += m.end()
-                    continue
+                        or (
+                            re.search(
+                                r"(?:outgoing\s+payments?|transfers?|logins?|cash-outs?|card\s+payments?|bill\s+payments?)\s*(?:\([^)]*)?$",
+                                before,
+                                flags=re.I,
+                            )
+                            and re.match(
+                                r"^(?:mfs\s+cash-?outs?|bill\s+payments?|card\s+payments?|logins?|transfers?)\b",
+                                after,
+                                flags=re.I,
+                            )
+                        )
+                        or (
+                            re.search(r"\bcity\s*$", before, flags=re.I)
+                            and re.match(r"^district\b", after, flags=re.I)
+                        )
+                        or (
+                            re.search(r"\bonline\s*$", before, flags=re.I)
+                            and re.match(r"^(?:pos|point\s+of\s+sale)\b", after, flags=re.I)
+                        )
+                        or (
+                            re.search(r"\bfraud\s*$", before, flags=re.I)
+                            and re.match(r"^legit(?:imate)?\b", after, flags=re.I)
+                        )
+                        or _inside_trailing_list(before, after)
+                    )
+                    if not skip_phrase:
+                        if scope_stack and scope_stack[-1] == "either":
+                            scope_stack.pop()
+                            if not scope_stack:
+                                if before:
+                                    parts.append(before)
+                                buf = []
+                                i += m_or_pair.end()
+                                continue
+                        elif not scope_stack:
+                            if before:
+                                parts.append(before)
+                            buf = []
+                            i += m_or_pair.end()
+                            continue
+                else:
+                    if m_and_pair and scope_stack and scope_stack[-1] == "both":
+                        after_opp = rest[m_and_pair.end() :].lstrip()
+                        if not _inside_trailing_list("".join(buf).strip(), after_opp):
+                            scope_stack.pop()
+                    elif m_or_pair and scope_stack and scope_stack[-1] == "either":
+                        after_opp = rest[m_or_pair.end() :].lstrip()
+                        if not re.match(r"^(?:more|less|null|older|above|fewer)\b", after_opp, flags=re.I):
+                            scope_stack.pop()
+
         buf.append(ch)
         i += 1
 
@@ -284,6 +366,64 @@ def _split_top_level(text: str, sep_word: str) -> list[str]:
     if tail:
         parts.append(tail)
     return parts
+
+
+def _split_spoken_list(text: str, sep_word: str) -> list[str]:
+    """Split a spoken list ('A, B, and C' or 'A, B, or C') respecting quotes, parens, and nesting."""
+    conj_parts = _split_top_level(text, sep_word)
+    result: list[str] = []
+    for chunk in conj_parts:
+        # Further split chunk on top-level commas not inside quotes/parens/contains_any/lists/both/either
+        in_quotes = False
+        paren_depth = 0
+        scope_stack: list[str] = []
+        buf: list[str] = []
+        i = 0
+        n = len(chunk)
+        while i < n:
+            ch = chunk[i]
+            if ch == '"':
+                in_quotes = not in_quotes
+                buf.append(ch)
+                i += 1
+                continue
+            if not in_quotes:
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")" and paren_depth > 0:
+                    paren_depth -= 1
+                if paren_depth == 0:
+                    rest = chunk[i:]
+                    if i == 0 or chunk[i - 1] in " ,)(":
+                        if re.match(r"^both\s+(?!of\b)", rest, flags=re.I):
+                            scope_stack.append("both")
+                        elif re.match(r"^either\s+(?!of\b)", rest, flags=re.I):
+                            scope_stack.append("either")
+                        elif scope_stack and scope_stack[-1] == "both" and re.match(r"^(?:,\s*)?\band\b\s+", rest, flags=re.I):
+                            scope_stack.pop()
+                        elif scope_stack and scope_stack[-1] == "either" and re.match(r"^(?:,\s*)?\bor\b\s+", rest, flags=re.I):
+                            after_or = rest[re.match(r"^(?:,\s*)?\bor\b\s+", rest, flags=re.I).end() :].lstrip()
+                            if not re.match(r"^(?:more|less|null|older|above|fewer)\b", after_or, flags=re.I):
+                                scope_stack.pop()
+                    if ch == "," and not scope_stack:
+                        before = "".join(buf).strip()
+                        after = chunk[i + 1 :].lstrip()
+                        if (
+                            not re.search(r"\bcontains\s+any\s+of(?:\s+these)?\s*$", before, flags=re.I)
+                            and not _inside_trailing_list(before, after)
+                            and _CLAUSE_START_OR_VERB_RE.search(after.split(",")[0])
+                        ):
+                            if before:
+                                result.append(before)
+                            buf = []
+                            i += 1
+                            continue
+            buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip(" ,")
+        if tail:
+            result.append(tail)
+    return result
 
 
 def _parse_typed_value(raw: str, expected_type: str | None = None) -> Any:
@@ -312,7 +452,7 @@ def _parse_typed_value(raw: str, expected_type: str | None = None) -> Any:
     if m_int:
         return int(m_int.group(1))
 
-    low = s.lower()
+    low = re.sub(r"^(?:an?|the)\s+", "", s.lower()).strip()
     if low in RAIL_PLAIN_TO_ENUM:
         return RAIL_PLAIN_TO_ENUM[low]
     if low in SEGMENT_PLAIN_TO_ENUM:
@@ -332,17 +472,39 @@ def _parse_typed_value(raw: str, expected_type: str | None = None) -> Any:
 
 
 def _parse_list_items(raw: str, expected_type: str | None = None) -> list[Any]:
-    """Parse a list of items from English ('"A", "B" or "C"' or 'NPSB, RTGS')."""
+    """Parse a list of items from English ('"A", "B" or "C"' or 'the number 1, "7000"')."""
     s = raw.strip(" .,\t\n")
     if re.search(r"\bempty\s+list\b", s, flags=re.I):
         return []
-    # If quoted strings are present, extract them in order
-    quoted = _QUOTED_STR_RE.findall(s)
-    if quoted:
-        return quoted
-    # Split on ',' and 'or' / 'and'
-    tokens = re.split(r"\s*,\s*|\s+\bor\b\s+|\s+\band\b\s+", s)
-    return [_parse_typed_value(t, expected_type) for t in tokens if t.strip()]
+    # Split outside quotes on ',' or 'or' / 'and' so mixed-type items are preserved
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_quotes:
+            rest = s[i:]
+            m_sep = re.match(r"^(?:\s*,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+)", rest, flags=re.I)
+            if m_sep:
+                tok = "".join(buf).strip()
+                if tok:
+                    tokens.append(tok)
+                buf = []
+                i += m_sep.end()
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        tokens.append(tail)
+    return [_parse_typed_value(t, expected_type) for t in tokens if t]
 
 
 def _extract_number(text: str) -> int | None:
@@ -371,14 +533,24 @@ def _resolve_fact_and_leaf(clause: str) -> dict[str, Any] | None:
             return {"fact": "counterparty.is_new", "op": "eq", "value": True}
 
     if re.search(r"\bconfirmed\s+fraud(?:ster)?\b|\bconfirmed\s+as\s+(?:a\s+)?fraudster\b", low):
-        if not re.search(r"\b(?:equals|is\s+equal\s+to|is\s+missing)\b", low):
+        if not re.search(r"\b(?:equals|is\s+equal\s+to|is\s+not\s+equal\s+to|is\s+something\s+other\s+than|is\s+missing|is\s+one\s+of|is\s+none\s+of|is\s+(?:true|false))\b", low):
             val = False if re.search(r"\bnot\b", low) else True
             return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": val}
 
     if re.search(r"\bfrom\s+(?:the\s+)?(?:customer'?s?\s+)?home\s+(?:geo|city|district)\b|\bgeo\s+is\s+home\b", low):
-        if not re.search(r"\b(?:equals|is\s+equal\s+to|is\s+missing)\b", low):
+        if not re.search(r"\b(?:equals|is\s+equal\s+to|is\s+not\s+equal\s+to|is\s+something\s+other\s+than|is\s+missing|is\s+one\s+of|is\s+none\s+of|is\s+(?:true|false))\b", low):
             val = False if re.search(r"\bnot\b", low) else True
             return {"fact": "txn.geo_is_home", "op": "eq", "value": val}
+
+    # Direct event type phrasing: "it is a transfer", "this event is a card payment", etc.
+    m_evt_lit = re.match(
+        r"^(?:it's|it\s+is|this(?:\s+event)?\s+is|the\s+event(?:\s+type)?\s+is)\s+(?:an?\s+)?(.+)$",
+        low,
+    )
+    if m_evt_lit:
+        cand = m_evt_lit.group(1).strip()
+        if cand in PLAIN_TO_EVENT_TYPE:
+            return {"fact": "event.type", "op": "eq", "value": PLAIN_TO_EVENT_TYPE[cand]}
 
     # 3. Identify fact keyword from phrase
     fact = _identify_fact_keyword(low)
@@ -510,6 +682,10 @@ def _identify_fact_keyword(low: str) -> str | None:
         if "beneficiary" in low:
             return "counterparty.mins_since_beneficiary_add"
 
+    # f.cust_amt_60m
+    if ("sum" in low or "total" in low) and "60" in low and ("transfer" in low and "login" in low):
+        return "f.cust_amt_60m"
+
     # f.out_count_{N}m / f.out_cnt_60m / f.out_sum_{N}m / f.out_sum_30m_inc / f.out_new_sum_90m
     if "outgoing payment" in low or ("transfer" in low and "mfs cash-out" in low and "card payment" in low and "bill payment" in low):
         m_win = re.search(r"\b(\d+)\s+minutes?\b", low)
@@ -592,9 +768,9 @@ def _identify_fact_keyword(low: str) -> str | None:
         return "account.balance"
     if "hour" in low and ("dhaka" in low or "event happened" in low):
         return "txn.hour"
-    if "home_geo" in low or "home city" in low or "home district" in low or "geo is home" in low:
+    if "geo is home" in low or ("whether" in low and "home" in low and ("geo" in low or "city" in low or "district" in low)):
         return "txn.geo_is_home"
-    if "monthly" in low and ("percent" in low or "%" in low or "avg" in low or "average" in low):
+    if ("percent" in low or "%" in low or "pct" in low) and "monthly" in low:
         return "txn.amount_pct_of_monthly_avg"
     if "whether the payee is new" in low or "payee is new" in low:
         return "counterparty.is_new"
@@ -605,22 +781,40 @@ def _identify_fact_keyword(low: str) -> str | None:
     if "beneficiary" in low and "minute" in low:
         return "counterparty.mins_since_beneficiary_add"
 
-    # --- Event fields ---
+    # --- Event fields (all 36 event.* keywords) ---
     if "memo" in low:
         return "event.memo"
+    if "average monthly" in low or "avg_monthly_out" in low:
+        return "event.customer.avg_monthly_out"
     if "amount" in low:
         return "event.amount"
-    if "rail" in low or any(r in low for r in ("npsb", "beftn", "rtgs", "internal")):
+    if "rail" in low or any(re.search(rf"\b{r}\b", low) for r in ("npsb", "beftn", "rtgs", "internal")):
         return "event.rail"
-    if "merchant" in low and "category" in low:
-        return "event.merchant.category"
-    if "merchant" in low and "country" in low:
-        return "event.merchant.country"
-    if "entry mode" in low or "online" in low or "pos" in low or "point of sale" in low:
+    if "merchant" in low:
+        if "category" in low:
+            return "event.merchant.category"
+        if "country" in low:
+            return "event.merchant.country"
+        return "event.merchant.id"
+    if "entry mode" in low or re.search(r"\b(?:online|pos|point of sale)\b", low):
         return "event.entry_mode"
     if "biller" in low and "category" in low:
         return "event.biller_category"
-    if "segment" in low or any(seg in low for seg in SEGMENT_PLAIN_TO_ENUM):
+    if "beneficiary" in low:
+        if "bank" in low:
+            return "event.beneficiary.bank"
+        if "name" in low:
+            return "event.beneficiary.name"
+        return "event.beneficiary.account_id"
+    if "payee" in low or "counterparty" in low:
+        if "bank" in low:
+            return "event.counterparty.bank"
+        if "name" in low:
+            return "event.counterparty.name"
+        if "first_seen" in low or "first paid" in low:
+            return "event.counterparty.first_seen"
+        return "event.counterparty.account_id"
+    if "segment" in low or any(re.search(rf"\b{re.escape(seg)}\b", low) for seg in SEGMENT_PLAIN_TO_ENUM):
         return "event.customer.segment"
     if "age band" in low or "aged " in low or any(ab in low for ab in AGE_BAND_PLAIN_TO_ENUM):
         return "event.customer.age_band"
@@ -628,17 +822,41 @@ def _identify_fact_keyword(low: str) -> str | None:
         return "event.customer.account_age_days"
     if "last active" in low:
         return "event.customer.last_active_days"
+    if "home_geo" in low or "usual city" in low or "usual district" in low or "home city" in low or "home district" in low:
+        return "event.customer.home_geo"
+    if "customer" in low and ("id" in low or "identifier" in low):
+        return "event.customer.id"
+    if "account" in low and ("id" in low or "own account" in low):
+        return "event.account_id"
+    if "old device" in low or "device before" in low:
+        return "event.old_device_id"
+    if "new device" in low or "device after" in low:
+        return "event.new_device_id"
+    if "device" in low:
+        return "event.device_id"
+    if "agent" in low:
+        return "event.agent_id"
+    if "card" in low:
+        return "event.card_id"
+    if "reset method" in low or "password was reset" in low or "method" in low:
+        return "event.method"
     if "source country" in low or "from abroad" in low:
         return "event.source_country"
+    if "paid the salary" in low or "salary source" in low or ("source" in low and "salary" in low):
+        return "event.source"
+    if "login worked" in low or "login succeeded" in low or "success" in low:
+        return "event.success"
     if "event type" in low or "type of event" in low:
         return "event.type"
     if "geo" in low or "location" in low or "place" in low:
         return "event.geo"
+    if "ref_seq" in low or "earlier event" in low:
+        return "event.ref_seq"
     if "verdict" in low:
         return "event.verdict"
 
     # Unknown fact fallback (Rule Language §1.5: anything else counts as missing)
-    if re.search(r"\b(?:risk\s+score|credit\s+score|unknown)\b", low):
+    if re.search(r"\b(?:risk\s+score|credit\s+score|fraud\s+score|trust\s+score|score|unknown)\b", low):
         return "unknown.external_fact"
     return None
 
@@ -663,16 +881,14 @@ def _parse_condition_expr(text: str) -> dict[str, Any] | None:
             return None
         return {"not": inner}
 
-    # Explicit group header: "when three things come together: ..." / "all of these: ..."
+    # Explicit group header: "three things come together: ..." / "all of these: ..."
     m_all_hdr = re.match(
-        r"^(?:all\s+of\s+these|(?:two|three|four|five)\s+things(?:\s+come\s+together)?)\s*:\s*(.+)$",
+        r"^(?:all\s+of\s+these|(?:two|three|four|five|six)\s+things(?:\s+come\s+together)?)\s*:\s*(.+)$",
         s,
         flags=re.I,
     )
     if m_all_hdr:
-        items = _split_top_level(m_all_hdr.group(1), "and")
-        if len(items) == 1:
-            items = [p.strip() for p in re.split(r"\s*,\s*", m_all_hdr.group(1)) if p.strip()]
+        items = _split_spoken_list(m_all_hdr.group(1), "and")
         children = [_parse_condition_expr(it) for it in items]
         if any(c is None for c in children):
             return None
@@ -680,13 +896,21 @@ def _parse_condition_expr(text: str) -> dict[str, Any] | None:
 
     m_any_hdr = re.match(r"^(?:any\s+(?:one\s+)?of\s+these)\s*:\s*(.+)$", s, flags=re.I)
     if m_any_hdr:
-        items = _split_top_level(m_any_hdr.group(1), "or")
-        if len(items) == 1:
-            items = [p.strip() for p in re.split(r"\s*,\s*", m_any_hdr.group(1)) if p.strip()]
+        items = _split_spoken_list(m_any_hdr.group(1), "or")
         children = [_parse_condition_expr(it) for it in items]
         if any(c is None for c in children):
             return None
         return {"any": [c for c in children if c is not None]}
+
+    # Top-level "either ... or ..." (Rule Language §1.7)
+    m_either = re.match(r"^either\s+(?!of\b)(.+)$", s, flags=re.I)
+    if m_either:
+        or_parts = _split_top_level(m_either.group(1).strip(), "or")
+        if len(or_parts) > 1:
+            children = [_parse_condition_expr(p) for p in or_parts]
+            if any(c is None for c in children):
+                return None
+            return {"any": [c for c in children if c is not None]}
 
     # Split by top-level "and"
     and_parts = _split_top_level(s, "and")
@@ -695,11 +919,6 @@ def _parse_condition_expr(text: str) -> dict[str, Any] | None:
         if any(c is None for c in children):
             return None
         return {"all": [c for c in children if c is not None]}
-
-    # Strip "both ..." / "either ..."
-    m_either = re.match(r"^either\s+(.+)$", s, flags=re.I)
-    if m_either:
-        s = m_either.group(1).strip()
 
     # Split by top-level "or"
     or_parts = _split_top_level(s, "or")
@@ -710,7 +929,7 @@ def _parse_condition_expr(text: str) -> dict[str, Any] | None:
         return {"any": [c for c in children if c is not None]}
 
     # Strip "both ..."
-    m_both = re.match(r"^both\s+(.+)$", s, flags=re.I)
+    m_both = re.match(r"^both\s+(?!of\b)(.+)$", s, flags=re.I)
     if m_both:
         return _parse_condition_expr(m_both.group(1))
 
