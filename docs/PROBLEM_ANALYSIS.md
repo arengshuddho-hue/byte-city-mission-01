@@ -117,3 +117,15 @@ Each `session_id` is an isolated simulated banking night (`seq = 1..N`), running
    - `txn.amount_pct_of_monthly_avg = (amount * 100) // max(1, avg_monthly_out)`.
    - `counterparty.first_seen_days = (event_dhaka_date - first_seen_date).days`.
    - `counterparty.mins_since_beneficiary_add = int((t - last_add_ts).total_seconds() // 60)`.
+
+---
+
+## 4. Night 0 (`P-03`) Companion Fixture Reference
+
+Stored at `tests/fixtures/Night_Watch_Night_0.json` (session `S-014`, 7 events):
+1. **Out-of-order wave (`waves[0]`):** `{"kind": "ooo", "order": [4, 3]}` — `deliveries[]` lists `seq 3` before `seq 4`, so test harnesses must send `seq 4` (`SIM_SWAP`, `received_at: 23:05:04`) **before** `seq 3` (`LOGIN`, `received_at: 23:06:10`) inside `block: 0` (`<= 100 ms` apart) to simulate the actual out-of-order delivery!
+2. **Rule rewording across `RULES_UPDATE` (`seq 1` vs `seq 5`):** `R-ATO-02` keeps the exact same meaning with different natural-English framing (`"on top of both of those"` vs `"when three things come together:"`, `"50000 Taka or more"` vs `"at least 50000 Taka"`).
+3. **`facts` completeness (`seq 6`):** Even though `R-ATO-02` did **not** match and `R-ATO-03` did, `seq 6` `body.facts` includes all 4 built-in/feature facts read by **both** enabled rules (`f.mins_since_sim_swap: 15`, `counterparty.is_new: true`, `f.out_count_10m: 0`, `f.failed_logins_45m: 2`), and omits `event.amount`.
+4. **Cross-update history (`seq 6`):** `R-ATO-03` was added in `seq 5` (`23:10:00`), yet `f.failed_logins_45m` counts `seq 2` (`22:40:00`) and `seq 3` (`23:03:00`) from before the update (`= 2`).
+5. **Hold reservation (`seq 6`):** `HOLD` for `15000` lowers `balance_after` from `80000` to `65000`.
+

@@ -97,7 +97,7 @@ tests/
 > - Encode every single keyword, enum mapping, and operator rule from `Night_Watch_Rule_Language.pdf` §1.3–§2 into `app/keyword_table.py`.
 > - Build a hybrid `RuleCompiler`: fast in-memory cache by rule `text` + deterministic parser for §1.7 English phrasing + optional OpenAI-compatible LLM fallback (`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` env vars via `httpx` with <4.5s timeout) validated against the AST schema. Notice unknown facts (not in Keyword Table) must compile as leaf conditions that evaluate to missing, NOT `CompilationError`.
 > - Build `RuleEvaluator`: strict `bool` vs `int` typing, missing/`null` -> `False` on all ops except `is_missing`, Unicode NFC lowercase for `contains_any`, priority + `id` tie-break sorting, `stop` handling, `referenced_facts` collection (only built-in + `f.*` on enabled rules).
-> - Write comprehensive tests in `tests/test_rules.py` (including Night 0 R-1 & R-2 rule texts) and verify `pytest tests/test_rules.py` passes 100%.
+> - Write comprehensive tests in `tests/test_rules.py` (including loading and compiling the Night 0 `R-1` & `R-2` rule texts directly from `tests/fixtures/Night_Watch_Night_0.json`) and verify `pytest tests/test_rules.py` passes 100%.
 
 ---
 
@@ -131,7 +131,7 @@ tests/
 > Follow `NightSessionProtocol` and `RuleEvaluatorProtocol` from `app/contracts.py`:
 > - Implement ALL 8 built-in facts and ALL 49 `f.*` features (including every `{N}` window) in `app/facts_features.py`. Double-check: (1) missing grouping key on current event returns `None`; (2) only the 6 inclusive features (`f.agents_90m`, `f.card_max_120m`, `f.cp_senders_30m`, `f.out_sum_30m_inc`, `f.senders_15m`, `f.senders_to_cp_60m`) include the current event; (3) `[t-W, t]` window includes both endpoints; (4) `history` includes every valid non-duplicate earlier event regardless of its decision.
 > - Implement `NightSessionState` in `app/ledger.py` covering the exact 7-step pipeline: Money-in (`SALARY_CREDIT`, `REMITTANCE_IN`) even to frozen accounts, `ACCOUNT_FROZEN`, `INSUFFICIENT_FUNDS`, Rule evaluation + `facts` dict, Dhaka-hour `HOLD_CAPACITY_EXCEEDED` (keeping `matched_rules`), `FREEZE`, `INTERNAL` transfer receiver credit, and `ANALYST_VERDICT` (`FRAUD`/`LEGIT` hold resolution + `confirmed_fraud`).
-> - Write unit tests in `tests/test_facts_ledger.py` and an end-to-end Night 0 test in `tests/test_night0.py` (using a local stub or Ridoy's evaluator once merged, and loading `Night_Watch_Night_0.json` from `NIGHT0_PATH` or `data/Night_Watch_Night_0.json`). Run `pytest` and verify all tests pass.
+> - Write unit tests in `tests/test_facts_ledger.py` and an end-to-end Night 0 test in `tests/test_night0.py` loading `tests/fixtures/Night_Watch_Night_0.json` (and replaying `waves[].order` out-of-order sequences, using a local stub or Ridoy's evaluator once merged). Run `pytest` and verify all tests pass.
 
 ---
 
