@@ -9,6 +9,7 @@ Architecture:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -952,13 +953,41 @@ def parse_rule_deterministic(text: str) -> tuple[dict[str, Any], CompiledOutcome
 # ---------------------------------------------------------------------------
 
 _LLM_SYSTEM_PROMPT = """You are a strict compiler for the Night Watch Fraud Rule Language.
-Convert the given English rule into a JSON object with keys: "when", "then", "stop".
-Schema:
-- "when": {"fact": "<keyword>", "op": "<op>", "value": <val>} | {"all": [...]} | {"any": [...]} | {"not": ...}
-- Valid ops: eq, neq, gt, gte, lt, lte, in, not_in, contains_any, is_missing.
-- "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE", "freeze": bool}
-- "stop": bool
+Convert the given English rule into ONE JSON object with keys: "when", "then", "stop".
+
+AST Schema:
+- "when":
+  {"fact": "<keyword>", "op": "<op>", "value": <val>}
+  | {"all": [ <condition>, ... ]}
+  | {"any": [ <condition>, ... ]}
+  | {"not": <condition>}
+- Valid ops:
+  - eq, neq (value must match fact JSON type; bool != int)
+  - gt, gte, lt, lte (integer numeric comparison)
+  - in, not_in (array of values)
+  - contains_any (array of strings, case-insensitive substring)
+  - is_missing (value: null)
+- "then":
+  {"decision": "APPROVE"|"HOLD"|"DECLINE",
+   "reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE",
+   "freeze": true|false}  (freeze only true on DECLINE when "freeze the account" is stated)
+- "stop": true ("don't check any further rules") | false ("keep checking the rest")
+
+Exact Keyword Table (use ONLY these keywords for defined concepts; use "unknown.<slug>" for any undefined concept like risk score):
+- Event types (for event.type): LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT
+- Event fields: event.type, event.amount, event.account_id, event.customer.id, event.customer.segment (STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL), event.customer.age_band (18-25|26-35|36-45|46-59|60+), event.customer.account_age_days, event.customer.last_active_days, event.customer.avg_monthly_out, event.customer.home_geo, event.geo, event.device_id, event.rail (NPSB|BEFTN|RTGS|INTERNAL), event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode (ONLINE|POS), event.biller_category, event.source, event.source_country, event.success, event.old_device_id, event.new_device_id, event.method, event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict (FRAUD|LEGIT)
+- Built-in facts: account.balance, txn.hour, txn.geo_is_home, txn.amount_pct_of_monthly_avg, counterparty.is_new, counterparty.first_seen_days, counterparty.confirmed_fraud, counterparty.mins_since_beneficiary_add
+- Features: f.agents_90m, f.bills_20m, f.card_30m, f.card_cnt_5m, f.card_count_10m, f.card_max_120m, f.card_max_30m, f.card_txn_15m, f.cash_count_60m, f.cash_max_45m, f.cashouts_10m, f.cp_senders_30m, f.cust_amt_60m, f.dev_big_60m, f.dev_fail_30m, f.dev_people_60m, f.devices_60m, f.failed_25m, f.failed_logins_{20|30|45|60}m, f.last_memo, f.last_out_memo, f.last_reset_method, f.mins_since_device_change, f.mins_since_fail, f.mins_since_login, f.mins_since_out, f.mins_since_reset, f.mins_since_sim_swap, f.new_device, f.out_cnt_60m, f.out_count_{10|15|20|25|30}m, f.out_new_sum_90m, f.out_sum_30m_inc, f.out_sum_{15|30|60|90}m, f.payers_60m, f.senders_15m, f.senders_to_cp_60m, f.small_card_10m, f.tr_max_60m
+
 Return ONLY valid JSON, no markdown."""
+
+
+def _strip_json_fences(content: str) -> str:
+    s = content.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.I)
+        s = re.sub(r"\s*```$", "", s)
+    return s.strip()
 
 
 class RuleCompiler(RuleCompilerProtocol):
@@ -972,9 +1001,26 @@ class RuleCompiler(RuleCompilerProtocol):
         llm_timeout_s: float = 4.0,
     ) -> None:
         self._cache: dict[str, tuple[dict[str, Any], CompiledOutcome, bool]] = {}
-        self.llm_base_url = llm_base_url if llm_base_url is not None else os.getenv("LLM_BASE_URL", "")
-        self.llm_api_key = llm_api_key if llm_api_key is not None else os.getenv("LLM_API_KEY", "")
-        self.llm_model = llm_model if llm_model is not None else os.getenv("LLM_MODEL", "gpt-4o-mini")
+        self.llm_base_url = (
+            llm_base_url
+            if llm_base_url is not None
+            else (
+                os.getenv("LLM_BASE_URL")
+                or os.getenv("OMNIROUTE_BASE_URL")
+                or os.getenv("OPENAI_BASE_URL")
+                or ""
+            )
+        )
+        self.llm_api_key = (
+            llm_api_key
+            if llm_api_key is not None
+            else (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
+        )
+        self.llm_model = (
+            llm_model
+            if llm_model is not None
+            else os.getenv("LLM_MODEL", "hackathon-architect")
+        )
         self.llm_timeout_s = min(llm_timeout_s, 4.5)
 
     @staticmethod
@@ -1004,7 +1050,7 @@ class RuleCompiler(RuleCompilerProtocol):
                 resp = await client.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-            content = data["choices"][0]["message"]["content"]
+            content = _strip_json_fences(data["choices"][0]["message"]["content"])
             parsed = json.loads(content)
         except Exception as exc:
             raise CompilationError(f"LLM fallback failed: {exc}") from exc
@@ -1057,9 +1103,7 @@ class RuleCompiler(RuleCompilerProtocol):
         if not isinstance(raw_rules, list):
             raise CompilationError("ruleset.rules must be a list")
 
-        compiled_enabled: list[CompiledRule] = []
-        referenced_facts: set[str] = set()
-
+        enabled_specs: list[tuple[str, int, str]] = []
         for r in raw_rules:
             if not isinstance(r, dict):
                 raise CompilationError("Rule entry must be an object")
@@ -1074,10 +1118,18 @@ class RuleCompiler(RuleCompilerProtocol):
             text = r.get("text")
             if not isinstance(text, str) or not text.strip():
                 raise CompilationError(f"Empty text on rule {rule_id}")
+            enabled_specs.append((rule_id, priority, text))
 
-            when, then_outcome, stop = await self.compile_rule_text(text)
+        compiled_tuples = await asyncio.gather(
+            *(self.compile_rule_text(text) for _, _, text in enabled_specs)
+        )
+
+        compiled_enabled: list[CompiledRule] = []
+        referenced_facts: set[str] = set()
+        for (rule_id, priority, _), (when, then_outcome, stop) in zip(
+            enabled_specs, compiled_tuples
+        ):
             extract_referenced_facts(when, referenced_facts)
-
             compiled_enabled.append(
                 CompiledRule(
                     id=rule_id,
